@@ -1,0 +1,1389 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>browser-train: LLM training in a single HTML file</title>
+<style>
+body { font-family: Verdana, Geneva, sans-serif; font-size: 14px; line-height: 1.6; color: #222; background: #f6f6ef; margin: 0; padding: 20px; }
+.container { max-width: 720px; margin: 0 auto; }
+h1 { font-size: 18px; color: #000; margin: 0 0 4px; }
+h2 { font-size: 14px; color: #666; font-weight: normal; margin: 0 0 20px; }
+h3 { font-size: 13px; color: #000; margin: 16px 0 8px; border-bottom: 1px solid #ddd; padding-bottom: 4px; }
+p, li { font-size: 13px; color: #444; }
+small { font-size: 12px; color: #666; }
+code { background: #eee; padding: 1px 4px; font-size: 12px; }
+pre { background: #1a1a2e; color: #0f8; padding: 12px; border-radius: 4px; overflow-x: auto; font-size: 12px; line-height: 1.4; white-space: pre-wrap; word-break: break-all; }
+.controls { background: #fff; border: 1px solid #ddd; padding: 12px; margin: 12px 0; }
+.controls textarea { width: 100%; border: 1px solid #ccc; padding: 8px; font-family: monospace; font-size: 12px; resize: vertical; box-sizing: border-box; }
+.controls button { background: #ff6600; color: #fff; border: none; padding: 6px 14px; cursor: pointer; font-size: 12px; font-weight: bold; margin-right: 8px; }
+.controls button:disabled { background: #ccc; cursor: not-allowed; }
+.controls button.stop { background: #666; }
+.meta { color: #888; font-size: 11px; margin-top: 4px; }
+#stats { font-family: monospace; font-size: 12px; background: #fff; border: 1px solid #ddd; padding: 8px 12px; margin: 8px 0; display: none; }
+#stats span { margin-right: 16px; }
+#stats .val { color: #ff6600; font-weight: bold; }
+canvas { width: 100%; height: 100px; display: none; border: 1px solid #ddd; margin: 8px 0; }
+#samples { display: none; }
+.sample { border-left: 3px solid #ff6600; padding: 4px 8px; margin: 8px 0; background: #fff; }
+.sample .step { font-size: 11px; color: #888; margin-bottom: 2px; }
+.sample pre { background: #fafafa; color: #333; padding: 6px; margin: 0; font-size: 12px; }
+#cluster-info { font-size: 11px; color: #666; margin: 4px 0; display: none; }
+a { color: #ff6600; }
+hr { border: none; border-top: 1px solid #ddd; margin: 20px 0; }
+</style>
+</head>
+<body>
+<div class="container">
+
+<h1>browser-train</h1>
+<h2>full LLM training in one HTML file. no server, no deps, just open it.</h2>
+
+<p>This is a 345K-parameter GPT (3 layers, 4 heads, d=96) that trains from scratch in your browser using plain JS. Character-level tokenizer, tape-based autograd, AdamW, the whole thing. It fits in ~500 lines because I didn't try to make it pretty.</p>
+
+<p>The default corpus is 14KB of Shakespeare. With 345K params the model can't memorize it &mdash; it has to learn actual patterns: word structure, line breaks, which characters tend to follow which. Give it a few minutes and it starts producing recognizable iambic-ish dialogue.</p>
+
+<p>You can also paste your own text. Anything works as long as it's over 100 chars.</p>
+
+<p><small>Nerd details: causal self-attention (each position only sees previous positions), cross-entropy loss, gradient clipping at norm 1.0, LR warmup then cosine decay. Backprop walks a tape in reverse &mdash; same idea as PyTorch autograd but dumber. Open multiple tabs and they sync weights via BroadcastChannel.</small></p>
+
+<hr>
+
+<div class="controls">
+<textarea id="text-input" rows="4" placeholder="paste text here (100+ chars) or load shakespeare below"></textarea>
+<div style="margin-top:8px">
+<button id="start-btn" disabled>train</button>
+<button id="stop-btn" class="stop" style="display:none">stop</button>
+<button id="shak-btn" style="background:#666">load shakespeare (14KB)</button>
+</div>
+<div class="meta" id="meta-info"></div>
+</div>
+
+<div id="stats">
+<span>step <span class="val" id="s-step">0</span></span>
+<span>loss <span class="val" id="s-loss">-</span></span>
+<span>tok/s <span class="val" id="s-tps">-</span></span>
+<span><span class="val" id="s-params">-</span> params</span>
+</div>
+
+<canvas id="loss-chart"></canvas>
+
+<div id="samples">
+<h3>samples <span style="font-weight:normal;color:#888">(generated every 20 steps)</span></h3>
+<div id="samples-list"></div>
+</div>
+
+<div id="cluster-info"></div>
+
+<hr>
+<p><small><b>what to expect:</b> first ~50 steps are noise (loss starts at ln(vocab) ~3.5). by step 100-200 you'll see spaces in the right places. by 400+ it's writing recognizable words and dialogue structure. on a laptop it does 4-8 steps/sec, iphone safari 2-4. the loss won't hit 0 &mdash; that would mean the model memorized 15KB in 1.3MB of float32, which is impossible. it learns rules instead.</small></p>
+
+<p style="font-size:11px;color:#888">src: view source. multi-tab: open another tab to add a training node.</p>
+
+</div>
+
+<script>
+// browser-train: a GPT from scratch in vanilla js
+// everything below is the model, autograd, optimizer, tokenizer, and training loop
+
+const SHAKESPEARE = `First Citizen:
+Before we proceed any further, hear me speak.
+
+All:
+Speak, speak.
+
+First Citizen:
+You are all resolved rather to die than to famish?
+
+All:
+Resolved. resolved.
+
+First Citizen:
+First, you know Caius Marcius is chief enemy to the people.
+
+All:
+We know't, we know't.
+
+First Citizen:
+Let us kill him, and we'll have corn at our own price.
+Is't a verdict?
+
+All:
+No more talking on't; let it be done: away, away!
+
+Second Citizen:
+One word, good citizens.
+
+First Citizen:
+We are accounted poor citizens, the patricians good.
+What authority surfeits on would relieve us: if they
+would yield us but the superfluity, while it were
+wholesome, we might guess they relieved us humanely;
+but they think we are too dear: the leanness that
+afflicts us, the object of our misery, is as an
+inventory to particularise their abundance; our
+sufferance is a gain to them Let us revenge this with
+our pikes, ere we become rakes: for the gods know I
+speak this in hunger for bread, not in thirst for revenge.
+
+Second Citizen:
+Would you proceed especially against Caius Marcius?
+
+All:
+Against him first: he's a very dog to the commonalty.
+
+Second Citizen:
+Consider you what services he has done for his country?
+
+First Citizen:
+Very well; and could be content to give him good
+report fort, but that he pays himself with being proud.
+
+Second Citizen:
+Nay, but speak not maliciously.
+
+First Citizen:
+I say unto you, what he hath done famously, he did
+it to that end: though soft-conscienced men can be
+content to say it was for his country he did it to
+please his mother and to be partly proud; which he
+is, even till the altitude of his virtue.
+
+Second Citizen:
+What he cannot help in his nature, you account a
+vice in him. You must in no way say he is covetous.
+
+First Citizen:
+If I must not, I need not be barren of accusations;
+he hath faults, with surplus, to tire in repetition.
+What shouts are these? The other side o' the city
+is risen: why stay we prating here? to the Capitol!
+
+All:
+Come, come.
+
+First Citizen:
+Soft! who comes here?
+
+Second Citizen:
+Worthy Menenius Agrippa; one that hath always loved
+the people.
+
+First Citizen:
+He's one honest enough: would all the rest were so!
+
+MENENIUS:
+What work's, my countrymen, in hand? where go you
+With bats and clubs? The matter? speak, I pray you.
+
+First Citizen:
+Our business is not unknown to the senate; they have
+had inkling this fortnight what we intend to do,
+which now we'll show 'em in deeds. They say poor
+suitors have strong breaths: they shall know we
+have strong arms too.
+
+MENENIUS:
+Why, masters, my good friends, mine honest neighbours,
+Will you undo yourselves?
+
+First Citizen:
+We cannot, sir, we are undone already.
+
+MENENIUS:
+I tell you, friends, most charitable care
+Have the patricians of you. For your wants,
+Your suffering in this dearth, you may as well
+Strike at the heaven with your staves as lift them
+Against the Roman state, whose course will on
+The way it takes, cracking ten thousand curbs
+Of more strong link asunder than can ever
+Appear in your impediment. For the dearth,
+The gods, not the patricians, make it, and
+Your knees to them, not arms, must help. Alack,
+You are transported by calamity
+Thither where more attends you, and you slander
+The helms o' the state, who care for you like fathers,
+When you curse them as enemies.
+
+First Citizen:
+Care for us! True, indeed! They ne'er cared for us
+yet: suffer us to famish, and their store-houses
+crammed with grain; make edicts for usury, to
+support usurers; repeal daily any wholesome act
+established against the rich, and provide more
+piercing statutes daily, to chain up and restrain
+the poor. If the wars eat us not up, they will; and
+there's all the love they bear us.
+
+MENENIUS:
+Either you must
+Confess yourselves wondrous malicious,
+Or be accused of folly. I shall tell you
+A pretty tale: it may be you have heard it;
+But, since it serves my purpose, I will venture
+To stale 't a little more.
+
+First Citizen:
+Well, I'll hear it, sir: yet you must not think to
+fob off our disgrace with a tale: but, an 't please
+you, deliver.
+
+MENENIUS:
+There was a time when all the body's members
+Rebell'd against the belly, thus accused it:
+That only like a gulf it did remain
+I' the midst o' the body, idle and unactive,
+Still cupboarding the viand, never bearing
+Like labour with the rest, where the other instruments
+Did see and hear, devise, instruct, walk, feel,
+And, mutually participate, did minister
+Unto the appetite and affection common
+Of the whole body. The belly answer'd--
+
+First Citizen:
+Well, sir, what answer made the belly?
+
+MENENIUS:
+Sir, I shall tell you. With a kind of smile,
+Which ne'er came from the lungs, but even thus--
+For, look you, I may make the belly smile
+As well as speak--it tauntingly replied
+To the discontented members, the mutinous parts
+That envied his receipt; even so most fitly
+As you malign our senators for that
+They are not such as you.
+
+First Citizen:
+Your belly's answer? What!
+The kingly-crowned head, the vigilant eye,
+The counsellor heart, the arm our soldier,
+Our steed the leg, the tongue our trumpeter.
+With other muniments and petty helps
+In this our fabric, if that they--
+
+MENENIUS:
+What then?
+'Fore me, this fellow speaks! What then? what then?
+
+First Citizen:
+Should by the cormorant belly be restrain'd,
+Who is the sink o' the body,--
+
+MENENIUS:
+Well, what then?
+
+First Citizen:
+The former agents, if they did complain,
+What could the belly answer?
+
+MENENIUS:
+I will tell you
+If you'll bestow a small--of what you have little--
+Patience awhile, you'll hear the belly's answer.
+
+First Citizen:
+Ye're long about it.
+
+MENENIUS:
+Note me this, good friend;
+Your most grave belly was deliberate,
+Not rash like his accusers, and thus answer'd:
+'True is it, my incorporate friends,' quoth he,
+'That I receive the general food at first,
+Which you do live upon; and fit it is,
+Because I am the store-house and the shop
+Of the whole body: but, if you do remember,
+I send it through the rivers of your blood,
+Even to the court, the heart, to the seat o' the brain;
+And, through the cranks and offices of man,
+The strongest nerves and small inferior veins
+From me receive that natural competency
+Whereby they live: and though that all at once,
+You, my good friends,'--this says the belly, mark me,--
+
+First Citizen:
+Ay, sir; well, well.
+
+MENENIUS:
+'Though all at once cannot
+See what I do deliver out to each,
+Yet I can make my audit up, that all
+From me do back receive the flour of all,
+And leave me but the bran.' What say you to't?
+
+First Citizen:
+It was an answer: how apply you this?
+
+MENENIUS:
+The senators of Rome are this good belly,
+And you the mutinous members; for examine
+Their counsels and their cares, digest things rightly
+Touching the weal o' the common, you shall find
+No public benefit which you receive
+But it proceeds or comes from them to you
+And no way from yourselves. What do you think,
+You, the great toe of this assembly?
+
+First Citizen:
+I the great toe! why the great toe?
+
+MENENIUS:
+For that, being one o' the lowest, basest, poorest,
+Of this most wise rebellion, thou go'st foremost:
+Thou rascal, that art worst in blood to run,
+Lead'st first to win some vantage.
+But make you ready your stiff bats and clubs:
+Rome and her rats are at the point of battle;
+The one side must have bale.
+Hail, noble Marcius!
+
+MARCIUS:
+Thanks. What's the matter, you dissentious rogues,
+That, rubbing the poor itch of your opinion,
+Make yourselves scabs?
+
+First Citizen:
+We have ever your good word.
+
+MARCIUS:
+He that will give good words to thee will flatter
+Beneath abhorring. What would you have, you curs,
+That like nor peace nor war? the one affrights you,
+The other makes you proud. He that trusts to you,
+Where he should find you lions, finds you hares;
+Where foxes, geese: you are no surer, no,
+Than is the coal of fire upon the ice,
+Or hailstone in the sun. Your virtue is
+To make him worthy whose offence subdues him
+And curse that justice did it.
+Who deserves greatness
+Deserves your hate; and your affections are
+A sick man's appetite, who desires most that
+Which would increase his evil. He that depends
+Upon your favours swims with fins of lead
+And hews down oaks with rushes. Hang ye! Trust Ye?
+With every minute you do change a mind,
+And call him noble that was now your hate,
+Him vile that was your garland. What's the matter,
+That in these several places of the city
+You cry against the noble senate, who,
+Under the gods, keep you in awe, which else
+Would feed on one another? What's their seeking?
+
+MENENIUS:
+For corn at their own rates; whereof, they say,
+The city is well stored.
+
+MARCIUS:
+Hang 'em! They say!
+They'll sit by the fire, and presume to know
+What's done i' the Capitol; who's like to rise,
+Who thrives and who declines; side factions
+and give out
+Conjectural marriages; making parties strong
+And feebling such as stand not in their liking
+Below their cobbled shoes. They say there's
+grain enough!
+Would the nobility lay aside their ruth,
+And let me use my sword, I'll make a quarry
+With thousands of these quarter'd slaves, as high
+As I could pick my lance.
+
+MENENIUS:
+Nay, these are almost thoroughly persuaded;
+For though abundantly they lack discretion,
+Yet are they passing cowardly. But, I beseech you,
+What says the other troop?
+
+MARCIUS:
+They are dissolved: hang 'em!
+They said they were an-hungry; sigh'd forth proverbs,
+That hunger broke stone walls, that dogs must eat,
+That meat was made for mouths, that the gods sent not
+Corn for the rich men only: with these shreds
+They vented their complainings; which being answer'd,
+And a petition granted them, a strange one--
+To break the heart of generosity,
+And make bold power look pale--they threw their caps
+As they would hang them on the horns o' the moon,
+Shouting their emulation.
+
+MENENIUS:
+What is granted them?
+
+MARCIUS:
+Five tribunes to defend their vulgar wisdoms,
+Of their own choice: one's Junius Brutus,
+Sicinius Velutus, and I know not--'Sdeath!
+The rabble should have first unroof'd the city,
+Ere so prevail'd with me: it will in time
+Win upon power and throw forth greater themes
+For insurrection's arguing.
+
+MENENIUS:
+This is strange.
+
+MARCIUS:
+Go, get you home, you fragments!
+
+Messenger:
+Where's Caius Marcius?
+
+MARCIUS:
+Here: what's the matter?
+
+Messenger:
+The news is, sir, the Volsces are in arms.
+
+MARCIUS:
+I am glad on 't: then we shall ha' means to vent
+Our musty superfluity. See, our best elders.
+
+First Senator:
+Marcius, 'tis true that you have lately told us;
+The Volsces are in arms.
+
+MARCIUS:
+They have a leader,
+Tullus Aufidius, that will put you to 't.
+I sin in envying his nobility,
+And were I any thing but what I am,
+I would wish me only he.
+
+COMINIUS:
+You have fought together.
+
+MARCIUS:
+Were half to half the world by the ears and he.
+Upon my party, I'ld revolt to make
+Only my wars with him: he is a lion
+That I am proud to hunt.
+
+First Senator:
+Then, worthy Marcius,
+Attend upon Cominius to these wars.
+
+COMINIUS:
+It is your former promise.
+
+MARCIUS:
+Sir, it is;
+And I am constant. Titus Lartius, thou
+Shalt see me once more strike at Tullus' face.
+What, art thou stiff? stand'st out?
+
+TITUS:
+No, Caius Marcius;
+I'll lean upon one crutch and fight with t'other,
+Ere stay behind this business.
+
+MENENIUS:
+O, true-bred!
+
+First Senator:
+Your company to the Capitol; where, I know,
+Our greatest friends attend us.
+
+TITUS:
+
+COMINIUS:
+Noble Marcius!
+
+First Senator:
+
+MARCIUS:
+Nay, let them follow:
+The Volsces have much corn; take these rats thither
+To gnaw their garners. Worshipful mutiners,
+Your valour puts well forth: pray, follow.
+
+SICINIUS:
+Was ever man so proud as is this Marcius?
+
+BRUTUS:
+He has no equal.
+
+SICINIUS:
+When we were chosen tribunes for the people,--
+
+BRUTUS:
+Mark'd you his lip and eyes?
+
+SICINIUS:
+Nay. but his taunts.
+
+BRUTUS:
+Being moved, he will not spare to gird the gods.
+
+SICINIUS:
+Be-mock the modest moon.
+
+BRUTUS:
+The present wars devour him: he is grown
+Too proud to be so valiant.
+
+SICINIUS:
+Such a nature,
+Tickled with good success, disdains the shadow
+Which he treads on at noon: but I do wonder
+His insolence can brook to be commanded
+Under Cominius.
+
+BRUTUS:
+Fame, at the which he aims,
+In whom already he's well graced, can not
+Better be held nor more attain'd than by
+A place below the first: for what miscarries
+Shall be the general's fault, though he perform
+To the utmost of a man, and giddy censure
+Will then cry out of Marcius 'O if he
+Had borne the business!'
+
+SICINIUS:
+Besides, if things go well,
+Opinion that so sticks on Marcius shall
+Of his demerits rob Cominius.
+
+BRUTUS:
+Come:
+Half all Cominius' honours are to Marcius.
+Though Marcius earned them not, and all his faults
+To Marcius shall be honours, though indeed
+In aught he merit not.
+
+SICINIUS:
+Let's hence, and hear
+How the dispatch is made, and in what fashion,
+More than his singularity, he goes
+Upon this present action.
+
+BRUTUS:
+Lets along.
+
+First Senator:
+So, your opinion is, Aufidius,
+That they of Rome are entered in our counsels
+And know how we proceed.
+
+AUFIDIUS:
+Is it not yours?
+What ever have been thought on in this state,
+That could be brought to bodily act ere Rome
+Had circumvention? 'Tis not four days gone
+Since I heard thence; these are the words: I think
+I have the letter here; yes, here it is.
+'They have press'd a power, but it is not known
+Whether for east or west: the dearth is great;
+The people mutinous; and it is rumour'd,
+Cominius, Marcius your old enemy,
+Who is of Rome worse hated than of you,
+And Titus Lartius, a most valiant Roman,
+These three lead on this preparation
+Whither 'tis bent: most likely 'tis for you:
+Consider of it.'
+
+First Senator:
+Our army's in the field
+We never yet made doubt but Rome was ready
+To answer us.
+
+AUFIDIUS:
+Nor did you think it folly
+To keep your great pretences veil'd till when
+They needs must show themselves; which
+in the hatching,
+It seem'd, appear'd to Rome. By the discovery.
+We shall be shorten'd in our aim, which was
+To take in many towns ere almost Rome
+Should know we were afoot.
+
+Second Senator:
+Noble Aufidius,
+Take your commission; hie you to your bands:
+Let us alone to guard Corioli:
+If they set down before 's, for the remove
+Bring your army; but, I think, you'll find
+They've not prepared for us.
+
+AUFIDIUS:
+O, doubt not that;
+I speak from certainties. Nay, more,
+Some parcels of their power are forth already,
+And only hitherward. I leave your honours.
+If we and Caius Marcius chance to meet,
+'Tis sworn between us we shall ever strike
+Till one can do no more.
+
+All:
+The gods assist you!
+
+AUFIDIUS:`;
+
+// --- tensor class ---
+// just a typed array with shape info and a slot for gradients
+
+class Tensor {
+  constructor(data, shape, requiresGrad = false) {
+    this.data = data instanceof Float32Array ? data : new Float32Array(data);
+    this.shape = shape;
+    this.requiresGrad = requiresGrad;
+    this.grad = requiresGrad ? new Float32Array(this.data.length) : null;
+    this._backward = null;
+    this._prev = [];
+    this._op = '';
+  }
+
+  static zeros(shape, rg = false) {
+    const size = shape.reduce((a, b) => a * b, 1);
+    return new Tensor(new Float32Array(size), shape, rg);
+  }
+
+  static ones(shape, rg = false) {
+    const size = shape.reduce((a, b) => a * b, 1);
+    return new Tensor(new Float32Array(size).fill(1), shape, rg);
+  }
+
+  static randn(shape, rg = false, std = 0.02) {
+    const size = shape.reduce((a, b) => a * b, 1);
+    const data = new Float32Array(size);
+    for (let i = 0; i < size; i += 2) {
+      // box-muller
+      const u1 = Math.random(), u2 = Math.random();
+      const r = Math.sqrt(-2 * Math.log(u1));
+      data[i] = r * Math.cos(2 * Math.PI * u2) * std;
+      if (i + 1 < size) data[i + 1] = r * Math.sin(2 * Math.PI * u2) * std;
+    }
+    return new Tensor(data, shape, rg);
+  }
+
+  zeroGrad() { if (this.grad) this.grad.fill(0); }
+}
+
+// --- ops with backward ---
+// each op returns a new tensor and attaches a _backward closure
+// that knows how to propagate gradients to inputs
+
+function matmul(a, b) {
+  const M = a.shape[0], K = a.shape[1], N = b.shape[1];
+  const out = Tensor.zeros([M, N]);
+  const ad = a.data, bd = b.data, od = out.data;
+
+  for (let i = 0; i < M; i++)
+    for (let k = 0; k < K; k++) {
+      const aik = ad[i * K + k];
+      for (let j = 0; j < N; j++)
+        od[i * N + j] += aik * bd[k * N + j];
+    }
+
+  out._prev = [a, b];
+  out._op = 'matmul';
+  out._backward = () => {
+    const og = out.grad;
+    // dL/dA = dL/dOut * B^T
+    if (a.grad)
+      for (let i = 0; i < M; i++)
+        for (let j = 0; j < N; j++) {
+          const g = og[i * N + j];
+          for (let k = 0; k < K; k++)
+            a.grad[i * K + k] += g * bd[k * N + j];
+        }
+    // dL/dB = A^T * dL/dOut
+    if (b.grad)
+      for (let k = 0; k < K; k++)
+        for (let j = 0; j < N; j++) {
+          let s = 0;
+          for (let i = 0; i < M; i++) s += ad[i * K + k] * og[i * N + j];
+          b.grad[k * N + j] += s;
+        }
+  };
+  return out;
+}
+
+// matmul but B is transposed (used for the LM head: hidden @ embedding^T)
+function matmulTB(a, b) {
+  const M = a.shape[0], K = a.shape[1], N = b.shape[0];
+  const out = Tensor.zeros([M, N]);
+  const ad = a.data, bd = b.data, od = out.data;
+
+  for (let i = 0; i < M; i++)
+    for (let j = 0; j < N; j++) {
+      let s = 0;
+      for (let k = 0; k < K; k++) s += ad[i * K + k] * bd[j * K + k];
+      od[i * N + j] = s;
+    }
+
+  out._prev = [a, b];
+  out._op = 'matmulTB';
+  out._backward = () => {
+    const og = out.grad;
+    if (a.grad)
+      for (let i = 0; i < M; i++)
+        for (let k = 0; k < K; k++) {
+          let s = 0;
+          for (let j = 0; j < N; j++) s += og[i * N + j] * bd[j * K + k];
+          a.grad[i * K + k] += s;
+        }
+    if (b.grad)
+      for (let j = 0; j < N; j++)
+        for (let k = 0; k < K; k++) {
+          let s = 0;
+          for (let i = 0; i < M; i++) s += og[i * N + j] * ad[i * K + k];
+          b.grad[j * K + k] += s;
+        }
+  };
+  return out;
+}
+
+function addBias(a, b) {
+  const out = new Tensor(new Float32Array(a.data.length), a.shape.slice());
+  const bs = b.data.length;
+  for (let i = 0; i < a.data.length; i++) out.data[i] = a.data[i] + b.data[i % bs];
+
+  out._prev = [a, b];
+  out._op = 'addBias';
+  out._backward = () => {
+    if (a.grad) for (let i = 0; i < out.grad.length; i++) a.grad[i] += out.grad[i];
+    if (b.grad) for (let i = 0; i < out.grad.length; i++) b.grad[i % bs] += out.grad[i];
+  };
+  return out;
+}
+
+function layernorm(x, gamma, beta, eps = 1e-5) {
+  const D = x.shape[x.shape.length - 1];
+  const nVecs = x.data.length / D;
+  const out = new Tensor(new Float32Array(x.data.length), x.shape.slice());
+  const means = new Float32Array(nVecs);
+  const rstds = new Float32Array(nVecs);
+
+  for (let v = 0; v < nVecs; v++) {
+    const off = v * D;
+    let mean = 0;
+    for (let i = 0; i < D; i++) mean += x.data[off + i];
+    mean /= D;
+    means[v] = mean;
+
+    let variance = 0;
+    for (let i = 0; i < D; i++) { const d = x.data[off + i] - mean; variance += d * d; }
+    variance /= D;
+    const rstd = 1 / Math.sqrt(variance + eps);
+    rstds[v] = rstd;
+
+    for (let i = 0; i < D; i++)
+      out.data[off + i] = (x.data[off + i] - mean) * rstd * gamma.data[i] + beta.data[i];
+  }
+
+  out._prev = [x, gamma, beta];
+  out._op = 'layernorm';
+  out._backward = () => {
+    const og = out.grad;
+    for (let v = 0; v < nVecs; v++) {
+      const off = v * D, rstd = rstds[v], mean = means[v];
+      let dg_sum = 0, dg_xhat_sum = 0;
+      for (let i = 0; i < D; i++) {
+        const xhat = (x.data[off + i] - mean) * rstd;
+        const dy = og[off + i] * gamma.data[i];
+        dg_sum += dy;
+        dg_xhat_sum += dy * xhat;
+      }
+      for (let i = 0; i < D; i++) {
+        const xhat = (x.data[off + i] - mean) * rstd;
+        const dy = og[off + i] * gamma.data[i];
+        if (x.grad) x.grad[off + i] += rstd * (dy - (dg_sum + xhat * dg_xhat_sum) / D);
+        if (gamma.grad) gamma.grad[i] += og[off + i] * xhat;
+        if (beta.grad) beta.grad[i] += og[off + i];
+      }
+    }
+  };
+  return out;
+}
+
+function gelu(x) {
+  const SQRT_2_PI = Math.sqrt(2 / Math.PI);
+  const out = new Tensor(new Float32Array(x.data.length), x.shape.slice());
+  for (let i = 0; i < x.data.length; i++) {
+    const xi = x.data[i];
+    const t = SQRT_2_PI * (xi + 0.044715 * xi * xi * xi);
+    out.data[i] = xi * 0.5 * (1 + Math.tanh(t));
+  }
+
+  out._prev = [x];
+  out._op = 'gelu';
+  out._backward = () => {
+    if (!x.grad) return;
+    for (let i = 0; i < x.data.length; i++) {
+      const xi = x.data[i];
+      const t = SQRT_2_PI * (xi + 0.044715 * xi * xi * xi);
+      const th = Math.tanh(t);
+      const cdf = 0.5 * (1 + th);
+      const pdf = SQRT_2_PI * (1 + 3 * 0.044715 * xi * xi) * (1 - th * th);
+      x.grad[i] += out.grad[i] * (cdf + xi * 0.5 * pdf);
+    }
+  };
+  return out;
+}
+
+function reshape(x, newShape) {
+  const out = new Tensor(x.data, newShape.slice());
+  out._prev = [x];
+  out._op = 'reshape';
+  out._backward = () => {
+    if (x.grad) for (let i = 0; i < out.grad.length; i++) x.grad[i] += out.grad[i];
+  };
+  return out;
+}
+
+function crossEntropy(logits, targets) {
+  const B = targets.length, V = logits.data.length / B;
+  const probs = new Float32Array(logits.data.length);
+  let totalLoss = 0;
+
+  for (let b = 0; b < B; b++) {
+    const off = b * V;
+    let max = -Infinity;
+    for (let i = 0; i < V; i++) if (logits.data[off + i] > max) max = logits.data[off + i];
+    let sum = 0;
+    for (let i = 0; i < V; i++) { probs[off + i] = Math.exp(logits.data[off + i] - max); sum += probs[off + i]; }
+    for (let i = 0; i < V; i++) probs[off + i] /= sum;
+    totalLoss -= Math.log(probs[off + targets[b]] + 1e-10);
+  }
+
+  const loss = totalLoss / B;
+  const grad = new Tensor(new Float32Array(logits.data.length), logits.shape.slice());
+  for (let b = 0; b < B; b++) {
+    const off = b * V;
+    for (let i = 0; i < V; i++) grad.data[off + i] = probs[off + i] / B;
+    grad.data[off + targets[b]] -= 1 / B;
+  }
+  return { loss, grad };
+}
+
+// --- autograd ---
+// topological sort, then walk backward calling each node's _backward
+
+function backward(root) {
+  const topo = [], visited = new Set();
+  function build(t) {
+    if (visited.has(t)) return;
+    visited.add(t);
+    for (const p of t._prev) build(p);
+    topo.push(t);
+  }
+  build(root);
+
+  // allocate grad buffers for all intermediate nodes
+  for (const t of topo) {
+    if (!t.grad) t.grad = new Float32Array(t.data.length);
+    else if (t !== root) t.grad.fill(0);
+  }
+
+  // seed: if root grad was pre-filled (by loss function), use it. otherwise 1s.
+  let hasNonZero = false;
+  for (let i = 0; i < root.grad.length; i++) if (root.grad[i] !== 0) { hasNonZero = true; break; }
+  if (!hasNonZero) root.grad.fill(1);
+
+  // reverse pass
+  for (let i = topo.length - 1; i >= 0; i--)
+    if (topo[i]._backward) topo[i]._backward();
+}
+
+function clipGradNorm(params, maxNorm) {
+  let norm = 0;
+  for (const p of params) if (p.grad) for (let i = 0; i < p.grad.length; i++) norm += p.grad[i] ** 2;
+  norm = Math.sqrt(norm);
+  if (norm > maxNorm) {
+    const scale = maxNorm / (norm + 1e-6);
+    for (const p of params) if (p.grad) for (let i = 0; i < p.grad.length; i++) p.grad[i] *= scale;
+  }
+}
+
+function adamW(params, mState, vState, step, lr, beta1 = 0.9, beta2 = 0.95, eps = 1e-8, wd = 0.01) {
+  const bc1 = 1 - beta1 ** step, bc2 = 1 - beta2 ** step;
+  for (let p = 0; p < params.length; p++) {
+    const param = params[p];
+    if (!param.grad) continue;
+    const m = mState[p], v = vState[p];
+    for (let i = 0; i < param.data.length; i++) {
+      const g = param.grad[i];
+      m[i] = beta1 * m[i] + (1 - beta1) * g;
+      v[i] = beta2 * v[i] + (1 - beta2) * g * g;
+      const mHat = m[i] / bc1, vHat = v[i] / bc2;
+      param.data[i] -= lr * (mHat / (Math.sqrt(vHat) + eps) + wd * param.data[i]);
+    }
+  }
+}
+
+// --- tokenizer ---
+// character level: just maps each unique char to an integer
+
+class CharTokenizer {
+  constructor() { this.c2i = new Map(); this.i2c = []; }
+
+  build(text) {
+    const chars = [...new Set(text)].sort();
+    this.i2c = ['\x00', '\x01']; // pad, unk
+    this.c2i.set('\x00', 0);
+    this.c2i.set('\x01', 1);
+    for (const ch of chars) { this.c2i.set(ch, this.i2c.length); this.i2c.push(ch); }
+  }
+
+  encode(text) {
+    const ids = new Uint32Array(text.length);
+    for (let i = 0; i < text.length; i++) ids[i] = this.c2i.get(text[i]) ?? 1;
+    return ids;
+  }
+
+  decode(ids) { return Array.from(ids).map(id => this.i2c[id] ?? '?').join(''); }
+  get vocabSize() { return this.i2c.length; }
+}
+
+// --- model ---
+
+class Linear {
+  constructor(fanIn, fanOut) {
+    this.weight = Tensor.randn([fanIn, fanOut], true, Math.sqrt(2 / (fanIn + fanOut)));
+    this.bias = Tensor.zeros([fanOut], true);
+    this.bias.grad = new Float32Array(fanOut);
+  }
+  forward(x, B, T) {
+    const flat = reshape(x, [B * T, this.weight.shape[0]]);
+    const out = addBias(matmul(flat, this.weight), this.bias);
+    return reshape(out, [B, T, this.weight.shape[1]]);
+  }
+  params() { return [this.weight, this.bias]; }
+}
+
+// fused causal attention: computes Q*K^T, masks, softmax, *V in one pass
+// also stores everything needed for the backward pass
+function causalAttention(q, k, v, B, nHeads, T, headDim) {
+  const scale = 1 / Math.sqrt(headDim);
+  const outData = new Float32Array(B * T * nHeads * headDim);
+  const weights = new Float32Array(B * nHeads * T * T); // attention weights (for backward)
+
+  for (let b = 0; b < B; b++)
+    for (let h = 0; h < nHeads; h++)
+      for (let i = 0; i < T; i++) {
+        const qOff = b * T * nHeads * headDim + i * nHeads * headDim + h * headDim;
+
+        // compute attention scores for position i
+        let maxScore = -Infinity;
+        for (let j = 0; j <= i; j++) {  // causal: only attend to past
+          const kOff = b * T * nHeads * headDim + j * nHeads * headDim + h * headDim;
+          let score = 0;
+          for (let d = 0; d < headDim; d++) score += q.data[qOff + d] * k.data[kOff + d];
+          score *= scale;
+          weights[b * nHeads * T * T + h * T * T + i * T + j] = score;
+          if (score > maxScore) maxScore = score;
+        }
+
+        // softmax
+        let sum = 0;
+        for (let j = 0; j <= i; j++) {
+          const idx = b * nHeads * T * T + h * T * T + i * T + j;
+          weights[idx] = Math.exp(weights[idx] - maxScore);
+          sum += weights[idx];
+        }
+        for (let j = 0; j <= i; j++) weights[b * nHeads * T * T + h * T * T + i * T + j] /= sum;
+
+        // weighted sum of values
+        const oOff = b * T * nHeads * headDim + i * nHeads * headDim + h * headDim;
+        for (let j = 0; j <= i; j++) {
+          const w = weights[b * nHeads * T * T + h * T * T + i * T + j];
+          const vOff = b * T * nHeads * headDim + j * nHeads * headDim + h * headDim;
+          for (let d = 0; d < headDim; d++) outData[oOff + d] += w * v.data[vOff + d];
+        }
+      }
+
+  const out = new Tensor(outData, [B, T, nHeads * headDim]);
+  out._prev = [q, k, v];
+  out._op = 'causalAttn';
+  out._backward = () => {
+    const og = out.grad;
+    for (let b = 0; b < B; b++)
+      for (let h = 0; h < nHeads; h++)
+        for (let i = 0; i < T; i++) {
+          const oOff = b * T * nHeads * headDim + i * nHeads * headDim + h * headDim;
+
+          // gradient through value weighting
+          const dWeights = new Float32Array(T);
+          for (let j = 0; j <= i; j++) {
+            const vOff = b * T * nHeads * headDim + j * nHeads * headDim + h * headDim;
+            let dw = 0;
+            for (let d = 0; d < headDim; d++) dw += og[oOff + d] * v.data[vOff + d];
+            dWeights[j] = dw;
+          }
+
+          // dL/dV
+          for (let j = 0; j <= i; j++) {
+            const w = weights[b * nHeads * T * T + h * T * T + i * T + j];
+            const vOff = b * T * nHeads * headDim + j * nHeads * headDim + h * headDim;
+            for (let d = 0; d < headDim; d++) v.grad[vOff + d] += w * og[oOff + d];
+          }
+
+          // backprop through softmax
+          let dot = 0;
+          for (let j = 0; j <= i; j++) dot += dWeights[j] * weights[b * nHeads * T * T + h * T * T + i * T + j];
+
+          // dL/dQ, dL/dK
+          const qOff = b * T * nHeads * headDim + i * nHeads * headDim + h * headDim;
+          for (let j = 0; j <= i; j++) {
+            const ds = weights[b * nHeads * T * T + h * T * T + i * T + j] * (dWeights[j] - dot) * scale;
+            const kOff = b * T * nHeads * headDim + j * nHeads * headDim + h * headDim;
+            for (let d = 0; d < headDim; d++) {
+              q.grad[qOff + d] += ds * k.data[kOff + d];
+              k.grad[kOff + d] += ds * q.data[qOff + d];
+            }
+          }
+        }
+  };
+  return out;
+}
+
+class TransformerBlock {
+  constructor(dModel, nHeads, dFF) {
+    this.nHeads = nHeads;
+    this.headDim = dModel / nHeads;
+    this.dFF = dFF;
+    this.qProj = new Linear(dModel, dModel);
+    this.kProj = new Linear(dModel, dModel);
+    this.vProj = new Linear(dModel, dModel);
+    this.outProj = new Linear(dModel, dModel);
+    this.mlpUp = new Linear(dModel, dFF);
+    this.mlpDown = new Linear(dFF, dModel);
+    this.ln1g = Tensor.ones([dModel], true); this.ln1g.grad = new Float32Array(dModel);
+    this.ln1b = Tensor.zeros([dModel], true); this.ln1b.grad = new Float32Array(dModel);
+    this.ln2g = Tensor.ones([dModel], true); this.ln2g.grad = new Float32Array(dModel);
+    this.ln2b = Tensor.zeros([dModel], true); this.ln2b.grad = new Float32Array(dModel);
+  }
+
+  forward(x, B, T) {
+    // pre-norm attention + residual
+    const norm1 = layernorm(x, this.ln1g, this.ln1b);
+    const q = this.qProj.forward(norm1, B, T);
+    const k = this.kProj.forward(norm1, B, T);
+    const v = this.vProj.forward(norm1, B, T);
+    const attnOut = this.outProj.forward(
+      causalAttention(q, k, v, B, this.nHeads, T, this.headDim), B, T
+    );
+
+    // residual
+    const res1 = new Tensor(new Float32Array(x.data.length), x.shape.slice());
+    for (let i = 0; i < res1.data.length; i++) res1.data[i] = attnOut.data[i] + x.data[i];
+    res1._prev = [attnOut, x]; res1._op = 'res';
+    res1._backward = () => { for (let i = 0; i < res1.grad.length; i++) { attnOut.grad[i] += res1.grad[i]; x.grad[i] += res1.grad[i]; } };
+
+    // pre-norm MLP + residual
+    const norm2 = layernorm(res1, this.ln2g, this.ln2b);
+    let h = this.mlpUp.forward(norm2, B, T);
+    h = gelu(reshape(h, [B * T, this.dFF]));
+    const mlpOut = this.mlpDown.forward(reshape(h, [B, T, this.dFF]), B, T);
+
+    const res2 = new Tensor(new Float32Array(res1.data.length), res1.shape.slice());
+    for (let i = 0; i < res2.data.length; i++) res2.data[i] = mlpOut.data[i] + res1.data[i];
+    res2._prev = [mlpOut, res1]; res2._op = 'res';
+    res2._backward = () => { for (let i = 0; i < res2.grad.length; i++) { mlpOut.grad[i] += res2.grad[i]; res1.grad[i] += res2.grad[i]; } };
+
+    return res2;
+  }
+
+  params() {
+    return [this.ln1g, this.ln1b, ...this.qProj.params(), ...this.kProj.params(),
+            ...this.vProj.params(), ...this.outProj.params(),
+            this.ln2g, this.ln2b, ...this.mlpUp.params(), ...this.mlpDown.params()];
+  }
+}
+
+class GPT {
+  constructor(vocabSize, contextLen, nLayers, nHeads, dModel, dFF) {
+    this.vocabSize = vocabSize;
+    this.contextLen = contextLen;
+    this.dModel = dModel;
+    this.tokenEmb = Tensor.randn([vocabSize, dModel], true, 0.02);
+    this.posEmb = Tensor.randn([contextLen, dModel], true, 0.02);
+    this.blocks = [];
+    for (let i = 0; i < nLayers; i++) this.blocks.push(new TransformerBlock(dModel, nHeads, dFF));
+    this.lnGamma = Tensor.ones([dModel], true); this.lnGamma.grad = new Float32Array(dModel);
+    this.lnBeta = Tensor.zeros([dModel], true); this.lnBeta.grad = new Float32Array(dModel);
+  }
+
+  forward(tokens, B, T) {
+    const D = this.dModel;
+    // token embeddings + positional embeddings
+    const emb = new Float32Array(B * T * D);
+    for (let b = 0; b < B; b++)
+      for (let t = 0; t < T; t++) {
+        const tok = tokens[b * T + t];
+        const off = (b * T + t) * D;
+        for (let d = 0; d < D; d++) emb[off + d] = this.tokenEmb.data[tok * D + d] + this.posEmb.data[t * D + d];
+      }
+
+    let x = new Tensor(emb, [B, T, D]);
+    const savedTokens = tokens.slice(); // need this in backward
+    x._prev = [this.tokenEmb, this.posEmb];
+    x._op = 'embed';
+    x._backward = () => {
+      for (let b = 0; b < B; b++)
+        for (let t = 0; t < T; t++) {
+          const tok = savedTokens[b * T + t];
+          const off = (b * T + t) * D;
+          for (let d = 0; d < D; d++) {
+            this.tokenEmb.grad[tok * D + d] += x.grad[off + d];
+            this.posEmb.grad[t * D + d] += x.grad[off + d];
+          }
+        }
+    };
+
+    // transformer blocks
+    for (const block of this.blocks) x = block.forward(x, B, T);
+
+    // final layernorm + project to vocab
+    x = layernorm(x, this.lnGamma, this.lnBeta);
+    const flat = reshape(x, [B * T, D]);
+    return reshape(matmulTB(flat, this.tokenEmb), [B * T, this.vocabSize]);
+  }
+
+  loss(batchTokens, B, T) {
+    const inputs = new Uint32Array(B * T), targets = new Uint32Array(B * T);
+    for (let b = 0; b < B; b++)
+      for (let t = 0; t < T; t++) {
+        inputs[b * T + t] = batchTokens[b * (T + 1) + t];
+        targets[b * T + t] = batchTokens[b * (T + 1) + t + 1];
+      }
+    const logits = this.forward(inputs, B, T);
+    const { loss, grad } = crossEntropy(logits, targets);
+    logits.grad = grad.data;
+    return { loss, logits };
+  }
+
+  generate(prompt, maxTokens, temperature = 0.8) {
+    const result = new Uint32Array(prompt.length + maxTokens);
+    result.set(prompt);
+    let len = prompt.length;
+
+    for (let step = 0; step < maxTokens; step++) {
+      const start = Math.max(0, len - this.contextLen);
+      const ctx = result.slice(start, len);
+      const T = ctx.length;
+      const logits = this.forward(ctx, 1, T);
+      const V = this.vocabSize;
+      const lastLogits = logits.data.slice((T - 1) * V, T * V);
+
+      // temperature + softmax
+      for (let i = 0; i < lastLogits.length; i++) lastLogits[i] /= temperature;
+      let max = -Infinity;
+      for (let i = 0; i < lastLogits.length; i++) if (lastLogits[i] > max) max = lastLogits[i];
+      let sum = 0;
+      for (let i = 0; i < lastLogits.length; i++) { lastLogits[i] = Math.exp(lastLogits[i] - max); sum += lastLogits[i]; }
+      for (let i = 0; i < lastLogits.length; i++) lastLogits[i] /= sum;
+
+      // sample
+      const r = Math.random();
+      let cumulative = 0, sampled = 0;
+      for (let i = 0; i < lastLogits.length; i++) {
+        cumulative += lastLogits[i];
+        if (r < cumulative) { sampled = i; break; }
+      }
+      result[len++] = sampled;
+    }
+    return result.slice(prompt.length);
+  }
+
+  params() {
+    const p = [this.tokenEmb, this.posEmb];
+    for (const b of this.blocks) p.push(...b.params());
+    p.push(this.lnGamma, this.lnBeta);
+    return p;
+  }
+
+  paramCount() { return this.params().reduce((s, p) => s + p.data.length, 0); }
+}
+
+// --- training UI ---
+
+const CONFIG = { contextLen: 64, nLayers: 3, nHeads: 4, dModel: 96, dFF: 384 };
+const TRAIN = { batchSize: 4, seqLen: 48, lr: 1e-3, warmup: 20, maxSteps: 5000, genEvery: 20 };
+
+let model = null, tokenizer = null, encodedData = null;
+let params = null, mState = null, vState = null;
+let training = false, step = 0, lossHistory = [];
+
+const textEl = document.getElementById('text-input');
+const startEl = document.getElementById('start-btn');
+const stopEl = document.getElementById('stop-btn');
+const shakEl = document.getElementById('shak-btn');
+
+textEl.addEventListener('input', () => {
+  startEl.disabled = textEl.value.length < 100;
+  document.getElementById('meta-info').textContent = textEl.value.length + ' characters';
+});
+shakEl.addEventListener('click', () => { textEl.value = SHAKESPEARE; textEl.dispatchEvent(new Event('input')); });
+startEl.addEventListener('click', startTraining);
+stopEl.addEventListener('click', () => { training = false; });
+
+// multi-tab sync via BroadcastChannel
+let channel;
+try {
+  channel = new BroadcastChannel('browser-train');
+  channel.onmessage = (e) => {
+    const msg = e.data;
+    if (msg.type === 'CONFIG' && !training && !model) { textEl.value = msg.text; startTraining(); }
+    if (msg.type === 'WEIGHTS' && model) {
+      const w = msg.weights;
+      for (let i = 0; i < params.length; i++) params[i].data.set(new Float32Array(w[i]));
+    }
+  };
+} catch (e) { /* BroadcastChannel not available (file:// url) */ }
+
+function startTraining() {
+  try {
+    const text = textEl.value;
+    if (text.length < 100) return;
+
+    tokenizer = new CharTokenizer();
+    tokenizer.build(text);
+    const seqLen = Math.min(TRAIN.seqLen, Math.floor(text.length / 4));
+    TRAIN.seqLen = seqLen;
+
+    model = new GPT(tokenizer.vocabSize, CONFIG.contextLen, CONFIG.nLayers, CONFIG.nHeads, CONFIG.dModel, CONFIG.dFF);
+    encodedData = tokenizer.encode(text);
+    params = model.params();
+    mState = params.map(p => new Float32Array(p.data.length));
+    vState = params.map(p => new Float32Array(p.data.length));
+    step = 0;
+    lossHistory = [];
+    training = true;
+
+    document.getElementById('s-params').textContent = (model.paramCount() / 1000 | 0) + 'K';
+    document.getElementById('stats').style.display = 'block';
+    document.getElementById('loss-chart').style.display = 'block';
+    document.getElementById('samples').style.display = 'block';
+    startEl.disabled = true;
+    stopEl.style.display = 'inline';
+    textEl.disabled = true;
+    shakEl.disabled = true;
+
+    try { channel.postMessage({ type: 'CONFIG', text }); } catch (e) {}
+    document.getElementById('cluster-info').style.display = 'block';
+    document.getElementById('cluster-info').textContent = 'cluster: 1 node (coordinator). open more tabs to add workers.';
+
+    trainLoop();
+  } catch (e) {
+    alert('error: ' + e.message);
+    console.error(e);
+  }
+}
+
+async function trainLoop() {
+  try {
+    while (training && step < TRAIN.maxSteps) {
+      const t0 = performance.now();
+
+      // build random batch
+      const batch = new Uint32Array(TRAIN.batchSize * (TRAIN.seqLen + 1));
+      const maxStart = encodedData.length - TRAIN.seqLen - 1;
+      for (let b = 0; b < TRAIN.batchSize; b++) {
+        const start = Math.random() * maxStart | 0;
+        for (let t = 0; t <= TRAIN.seqLen; t++) batch[b * (TRAIN.seqLen + 1) + t] = encodedData[start + t];
+      }
+
+      // forward + backward
+      const { loss, logits } = model.loss(batch, TRAIN.batchSize, TRAIN.seqLen);
+      backward(logits);
+      clipGradNorm(params, 1.0);
+
+      // optimizer step
+      step++;
+      const lr = step < TRAIN.warmup
+        ? TRAIN.lr * step / TRAIN.warmup
+        : TRAIN.lr * 0.5 * (1 + Math.cos(Math.PI * (step - TRAIN.warmup) / (TRAIN.maxSteps - TRAIN.warmup)));
+      adamW(params, mState, vState, step, lr);
+      for (const p of params) p.zeroGrad();
+
+      const elapsed = (performance.now() - t0) / 1000;
+      const tps = TRAIN.batchSize * TRAIN.seqLen / elapsed;
+
+      // update UI
+      if (step % 5 === 0) {
+        lossHistory.push({ step, loss });
+        if (lossHistory.length > 300) lossHistory.shift();
+        updateStats(step, loss, tps);
+        drawChart();
+      }
+      if (step % TRAIN.genEvery === 0) {
+        const prompt = tokenizer.encode('\n');
+        const generated = model.generate(prompt, 120, 0.8);
+        addSample(tokenizer.decode(generated), step, loss);
+      }
+
+      // broadcast weights to other tabs
+      if (step % 100 === 0)
+        try { channel.postMessage({ type: 'WEIGHTS', step, weights: params.map(p => p.data.buffer.slice(0)) }); } catch (e) {}
+
+      // yield to keep UI responsive
+      await new Promise(r => setTimeout(r, 0));
+    }
+  } catch (e) {
+    addSample('ERROR: ' + e.message, step, 0);
+    console.error(e);
+  }
+  training = false;
+  stopEl.style.display = 'none';
+  startEl.disabled = false;
+  textEl.disabled = false;
+  shakEl.disabled = false;
+}
+
+function updateStats(s, loss, tps) {
+  document.getElementById('s-step').textContent = s;
+  document.getElementById('s-loss').textContent = loss.toFixed(3);
+  document.getElementById('s-tps').textContent = tps.toFixed(0);
+}
+
+function drawChart() {
+  const canvas = document.getElementById('loss-chart');
+  const ctx = canvas.getContext('2d');
+  const dpr = devicePixelRatio || 1;
+  const rect = canvas.getBoundingClientRect();
+  canvas.width = rect.width * dpr;
+  canvas.height = rect.height * dpr;
+  ctx.scale(dpr, dpr);
+  const w = rect.width, h = rect.height, pad = 30;
+  if (lossHistory.length < 2) return;
+
+  const losses = lossHistory.map(l => l.loss);
+  const maxLoss = Math.max(...losses), minLoss = Math.min(...losses);
+  const range = maxLoss - minLoss || 1;
+
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(0, 0, w, h);
+
+  // grid
+  ctx.strokeStyle = '#eee'; ctx.lineWidth = 1;
+  for (let i = 0; i <= 4; i++) {
+    const y = pad + (h - 2 * pad) * (i / 4);
+    ctx.beginPath(); ctx.moveTo(pad, y); ctx.lineTo(w - 5, y); ctx.stroke();
+    ctx.fillStyle = '#999'; ctx.font = '10px monospace'; ctx.textAlign = 'right';
+    ctx.fillText((maxLoss - range * i / 4).toFixed(2), pad - 3, y + 3);
+  }
+
+  // loss line
+  ctx.strokeStyle = '#ff6600'; ctx.lineWidth = 1.5; ctx.beginPath();
+  for (let i = 0; i < losses.length; i++) {
+    const x = pad + (w - pad - 5) * (i / (losses.length - 1));
+    const y = pad + (h - 2 * pad) * ((maxLoss - losses[i]) / range);
+    i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+  }
+  ctx.stroke();
+}
+
+function addSample(text, s, loss) {
+  const list = document.getElementById('samples-list');
+  const div = document.createElement('div');
+  div.className = 'sample';
+  div.innerHTML = `<div class="step">step ${s} · loss ${(loss || 0).toFixed(3)}</div><pre>${text.replace(/</g, '&lt;')}</pre>`;
+  list.prepend(div);
+  if (list.children.length > 15) list.removeChild(list.lastChild);
+}
+</script>
+</body>
+</html>
